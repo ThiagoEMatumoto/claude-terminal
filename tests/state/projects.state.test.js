@@ -23,6 +23,7 @@ const {
   updateProject,
   deleteProject,
   moveItemToFolder,
+  reorderItem,
   getQuickActions,
   addQuickAction,
   updateQuickAction,
@@ -649,6 +650,83 @@ describe('loadProjects', () => {
     await loadProjects();
     const state = projectsState.get();
     expect(state.projects).toEqual([]);
+  });
+
+  test('sanitizes folder with parentId === self.id and reintegrates into rootOrder', async () => {
+    window.electron_nodeModules.fs.promises.access.mockResolvedValue(undefined);
+    window.electron_nodeModules.fs.promises.mkdir.mockResolvedValue(undefined);
+    window.electron_nodeModules.fs.promises.readFile.mockResolvedValue(
+      JSON.stringify({
+        projects: [],
+        folders: [{ id: 'X', name: 'Self-ref', parentId: 'X', collapsed: false, children: [] }],
+        rootOrder: [],
+      })
+    );
+    await loadProjects();
+    const state = projectsState.get();
+    const folder = state.folders.find(f => f.id === 'X');
+    expect(folder.parentId).toBeNull();
+    expect(state.rootOrder).toContain('X');
+  });
+
+  test('sanitizes self-reference inside children array', async () => {
+    window.electron_nodeModules.fs.promises.access.mockResolvedValue(undefined);
+    window.electron_nodeModules.fs.promises.mkdir.mockResolvedValue(undefined);
+    window.electron_nodeModules.fs.promises.readFile.mockResolvedValue(
+      JSON.stringify({
+        projects: [
+          { id: 'proj-1', name: 'P1', path: '/p1', folderId: 'X', type: 'standalone' },
+          { id: 'proj-2', name: 'P2', path: '/p2', folderId: 'X', type: 'standalone' },
+        ],
+        folders: [{ id: 'X', name: 'F', parentId: null, collapsed: false, children: ['proj-1', 'X', 'proj-2'] }],
+        rootOrder: ['X'],
+      })
+    );
+    await loadProjects();
+    const state = projectsState.get();
+    const folder = state.folders.find(f => f.id === 'X');
+    expect(folder.children).not.toContain('X');
+    expect(folder.children).toEqual(expect.arrayContaining(['proj-1', 'proj-2']));
+  });
+
+  test('re-orphans folder whose parentId points to non-existent folder', async () => {
+    window.electron_nodeModules.fs.promises.access.mockResolvedValue(undefined);
+    window.electron_nodeModules.fs.promises.mkdir.mockResolvedValue(undefined);
+    window.electron_nodeModules.fs.promises.readFile.mockResolvedValue(
+      JSON.stringify({
+        projects: [],
+        folders: [{ id: 'X', name: 'Orphan', parentId: 'ghost-folder-id', collapsed: false, children: [] }],
+        rootOrder: [],
+      })
+    );
+    await loadProjects();
+    const state = projectsState.get();
+    const folder = state.folders.find(f => f.id === 'X');
+    expect(folder.parentId).toBeNull();
+    expect(state.rootOrder).toContain('X');
+  });
+});
+
+// ── reorderItem sanitization ──
+
+describe('reorderItem sanitization', () => {
+  test('does not introduce self-references when reordering folders', () => {
+    // Defense-in-depth: the isDescendantOf guard already returns early for
+    // self-targeting reorders, but the post-state sanitize ensures no leftover
+    // self-ref slips through. Reorder a healthy state and verify invariants hold.
+    resetState({
+      folders: [
+        { id: 'f1', name: 'A', parentId: null, collapsed: false, children: [] },
+        { id: 'f2', name: 'B', parentId: null, collapsed: false, children: [] },
+      ],
+      rootOrder: ['f1', 'f2'],
+    });
+    reorderItem('folder', 'f2', 'f1', 'before');
+    const state = projectsState.get();
+    state.folders.forEach(f => {
+      expect(f.parentId).not.toBe(f.id);
+      if (f.children) expect(f.children).not.toContain(f.id);
+    });
   });
 });
 

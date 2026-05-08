@@ -195,6 +195,50 @@ function isDescendantOf(folderId, ancestorId) {
 }
 
 /**
+ * Sanitize folder array against single-hop self-references and orphan parentIds.
+ * - Folder with parentId === own id → set parentId = null
+ * - Folder with own id in children[] → remove it from children
+ * - Folder with parentId pointing to non-existent folder → set parentId = null (re-orphan)
+ *
+ * Returns { folders, didSanitize }. Pure: does not mutate input.
+ *
+ * Note: multi-hop cycles (A → B → A) are prevented upstream by isDescendantOf().
+ * This helper handles the leftover single-hop and dangling cases that can survive
+ * import, sync, or pre-fix corruption.
+ *
+ * @param {Array} folders
+ * @returns {{ folders: Array, didSanitize: boolean }}
+ */
+function sanitizeFolders(folders) {
+  let didSanitize = false;
+
+  // Pass 1: single-hop self-refs
+  let next = folders.map(f => {
+    const needsParentFix = f.parentId === f.id;
+    const needsChildrenFix = f.children && f.children.includes(f.id);
+    if (!needsParentFix && !needsChildrenFix) return f;
+    didSanitize = true;
+    return {
+      ...f,
+      parentId: needsParentFix ? null : f.parentId,
+      children: needsChildrenFix ? f.children.filter(c => c !== f.id) : f.children,
+    };
+  });
+
+  // Pass 2: parentId pointing to non-existent folder → re-orphan
+  const folderIds = new Set(next.map(f => f.id));
+  next = next.map(f => {
+    if (f.parentId !== null && f.parentId !== undefined && !folderIds.has(f.parentId)) {
+      didSanitize = true;
+      return { ...f, parentId: null };
+    }
+    return f;
+  });
+
+  return { folders: next, didSanitize };
+}
+
+/**
  * Ensure data directory exists
  */
 async function ensureDataDir() {
@@ -295,6 +339,13 @@ async function loadProjects() {
         });
         folders = data.folders || [];
         rootOrder = data.rootOrder || [];
+
+        // Sanitize folder cycles and orphan parentIds inherited from disk.
+        // Must run BEFORE the rootOrder migration below so that folders with
+        // re-orphaned parentId (now null) are reintegrated into rootOrder.
+        const sanitizeResult = sanitizeFolders(folders);
+        folders = sanitizeResult.folders;
+        if (sanitizeResult.didSanitize) needsSave = true;
 
         // Ensure all root-level items are in rootOrder
         const rootItems = new Set(rootOrder);
@@ -752,18 +803,9 @@ function moveItemToFolder(itemType, itemId, targetFolderId) {
     }
   }
 
-  // Sanitize: prevent direct self-referencing folders (A.parentId === A.id).
+  // Sanitize: prevent self-references and dangling parentIds.
   // Note: multi-hop cycles (A → B → A) are prevented upstream by isDescendantOf().
-  folders = folders.map(f => {
-    const needsParentFix = f.parentId === f.id;
-    const needsChildrenFix = f.children && f.children.includes(f.id);
-    if (!needsParentFix && !needsChildrenFix) return f;
-    return {
-      ...f,
-      parentId: needsParentFix ? null : f.parentId,
-      children: needsChildrenFix ? f.children.filter(c => c !== f.id) : f.children,
-    };
-  });
+  folders = sanitizeFolders(folders).folders;
 
   projectsState.set({ folders, projects, rootOrder });
   saveProjects();
@@ -844,6 +886,9 @@ function reorderItem(itemType, itemId, targetId, position) {
       parentFolder.collapsed = false;
     }
   }
+
+  // Defense in depth: sanitize against self-references and dangling parentIds.
+  folders = sanitizeFolders(folders).folders;
 
   projectsState.set({ folders, projects, rootOrder });
   saveProjects();
